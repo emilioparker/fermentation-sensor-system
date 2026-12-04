@@ -4,15 +4,22 @@
 const long gmtOffset_sec      = -6 * 3600;
 const int  daylightOffset_sec = 0;
 
-// Configures NTP and blocks until time is synced.
-void syncTime() {
-  configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org");
+// Configures NTP and waits up to timeoutMs for the first sync.
+// Returns false on timeout. SNTP keeps retrying in the background after that,
+// so the clock can still sync later (check with getLocalTime(&t, 0)).
+bool syncTime(uint32_t timeoutMs = 30000) {
+  configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.google.com");
   struct tm timeinfo;
-  while (!getLocalTime(&timeinfo)) {
-    delay(500);
+  uint32_t start = millis();
+  while (!getLocalTime(&timeinfo, 1000)) {
+    if (millis() - start >= timeoutMs) {
+      Serial.println("NTP sync timed out, will keep retrying in background");
+      return false;
+    }
     Serial.println("Waiting for NTP...");
   }
   Serial.println("Time synced");
+  return true;
 }
 
 // Writes an ISO-8601 datetime string with fixed timezone offset into `out`.

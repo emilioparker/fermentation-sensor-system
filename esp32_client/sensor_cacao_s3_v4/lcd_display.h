@@ -4,8 +4,14 @@
 #include "DallasTemperature.h"
 #include "time.h"
 
-#define SDA_PIN 8
-#define SCL_PIN 9
+// BOARD_ESP32C3 is defined in the .ino before this header is included
+#if BOARD_ESP32C3
+  #define SDA_PIN 6   // XIAO D4
+  #define SCL_PIN 7   // XIAO D5
+#else
+  #define SDA_PIN 8
+  #define SCL_PIN 9
+#endif
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
