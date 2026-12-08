@@ -33,37 +33,37 @@ void lcdShowScanning() {
 
 void lcdShowTrying(const char* ssid) {
   lcd.clear();
-  lcd.setCursor(0, 0); lcd.print("Trying:");
+  lcd.setCursor(0, 0); lcd.print("Probando:");
   lcd.setCursor(0, 1); lcd.print(ssid);
 }
 
 void lcdShowConnected(const char* ssid) {
   lcd.clear();
-  lcd.setCursor(0, 0); lcd.print("Connected:");
+  lcd.setCursor(0, 0); lcd.print("Conectado:");
   lcd.setCursor(0, 1); lcd.print(ssid);
 }
 
 void lcdShowNoWifi() {
   lcd.clear();
-  lcd.print("No WiFi found");
+  lcd.print("Sin red WiFi");
 }
 
 void lcdShowSyncingTime() {
   lcd.clear();
-  lcd.print("Syncing time...");
+  lcd.print("Obteniendo hora");
 }
 
 void lcdShowUploadResult(bool success, int count) {
   lcd.clear();
   lcd.setCursor(0, 0);
   if (success) {
-    lcd.print("Upload OK");
+    lcd.print("Envio exitoso");
   } else {
-    lcd.print("Upload FAILED");
+    lcd.print("Envio FALLIDO");
   }
   lcd.setCursor(0, 1);
   lcd.print(count);
-  lcd.print(" entries");
+  lcd.print(" registros");
 }
 
 void lcdShowReadings(const struct tm& timeinfo,
@@ -71,7 +71,7 @@ void lcdShowReadings(const struct tm& timeinfo,
   lcd.clear();
   lcd.setCursor(0, 0);
   char timeBuf[17];
-  strftime(timeBuf, sizeof(timeBuf), "%m/%d %H:%M:%S", &timeinfo);
+  strftime(timeBuf, sizeof(timeBuf), "%d/%m %H:%M:%S", &timeinfo);
   lcd.print(timeBuf);
 
   lcd.setCursor(0, 1);

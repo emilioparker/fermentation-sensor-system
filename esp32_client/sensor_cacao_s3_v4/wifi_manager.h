@@ -7,7 +7,7 @@
 #define MAX_SSID_LEN  32
 #define MAX_PASS_LEN  64
 #define MAX_CANDIDATES 20
-#define WIFI_RETRY_INTERVAL 60000UL  // at most one reconnect attempt a minute
+#define WIFI_RETRY_INTERVAL 180000UL  // at most one reconnect attempt every 3 min.
 
 typedef struct {
   const char* ssid;
