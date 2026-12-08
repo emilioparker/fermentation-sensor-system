@@ -2,7 +2,7 @@
 // 0 = ESP32-S3 Dev Module, 1 = Seeed XIAO ESP32-C3
 #define BOARD_ESP32C3 0
 //
-// ESP32-S3:  Board "ESP32S3 Dev Module", Flash 16MB, PSRAM: OPI PSRAM,
+// ESP32-S3:  Board "ESP32S3 Dev Module", Flash 16MB, PSRAM: Disabled,
 //            Flash Mode QIO 80MHz, USB CDC On Boot: Enabled
 //            DS18B20 GPIO2, DHT11 GPIO4, LCD SDA GPIO8 / SCL GPIO9
 // ESP32-C3:  Board "XIAO_ESP32C3", USB CDC On Boot: Enabled
@@ -70,22 +70,19 @@ DHT dht(DHT_PIN, DHT_TYPE);
 
 #define SENSOR_ID    "sentry_stage_1"
 #define DATA_VERSION "05"
-#define SAMPLES_URL  "https://cacao.parkerlabs.dev/api/monitor/samples"
 
-// Circular buffer for temperature readings (allocated in PSRAM)
-#define PSRAM_READINGS    8640      // 30 days at 5 min
-#if BOARD_ESP32C3
-  #define FALLBACK_READINGS 1000    // C3 has no PSRAM: ~3.5 days in internal RAM (~99 KB)
-#else
-  #define FALLBACK_READINGS 100     // internal RAM if PSRAM is unavailable
-#endif
+// Readings waiting to upload are kept only in BUFFER_FILE on flash, so they
+// survive reboots. Uploads read the file UPLOAD_BATCH lines at a time.
 #define READING_LEN       99
 #define UPLOAD_BATCH      200       // entries per POST (new endpoint allows max 500)
 #define READ_INTERVAL    5000UL    // 5 seconds
+#define BOOT_SETTLE_MS    3000UL    // pause at the end of setup(), before the loop starts
 #define SAVE_INTERVAL    300000UL  // 5 minutes
 #define BUFFER_FILE      "/buffer.csv"
+#define BUFFER_TMP       "/buffer.tmp"
 #if ENABLE_HEALTH
 #define HEALTH_INTERVAL  300000UL  // 5 minutes
+#define FIRST_HEALTH_DELAY 30000UL // first health POST ~30 s after boot
 #define DHT_INTERVAL     12000UL   // 12 seconds between DHT11 reads
 #define HEALTH_VERSION   "01"
 
@@ -94,13 +91,31 @@ DHT dht(DHT_PIN, DHT_TYPE);
 #endif
 #endif
 
-char (*readingBuffer)[READING_LEN] = nullptr;
-int  maxReadings = 0;
-int  bufferHead  = 0;
-int  bufferCount = 0;
+
+enum class MonitorState : uint8_t {
+    Starting,
+    ConnectingToWifi,
+    GettingTime,
+    ReadingSensorData,
+    SendingData
+  };
+
+MonitorState state = MonitorState::Starting;
+
+// One upload batch, read from BUFFER_FILE (~20 KB)
+char batch[UPLOAD_BATCH][READING_LEN];
 
 unsigned long lastReadTime = 0;
 unsigned long lastSaveTime = 0;
+
+// Set when a reading is saved; the loop then switches to SendingData
+bool uploadDue = false;
+
+// Besides after each save, SendingData also runs this often: it retries
+// readings a failed upload left in BUFFER_FILE, reconnects WiFi if it's down,
+// and sends health when due
+#define SEND_RETRY_INTERVAL 60000UL  // 1 minute
+unsigned long lastSendAttempt = 0;
 
 // Running sums of the valid readings taken since the last save, per probe.
 // Each save stores the average over the window, then the sums are reset.
@@ -122,41 +137,58 @@ bool isValidTemp(float t) {
   return t != DEVICE_DISCONNECTED_C && t != 85.0f;
 }
 
-void allocateBuffer() {
-  if (psramFound()) {
-    readingBuffer = (char (*)[READING_LEN]) ps_malloc(PSRAM_READINGS * READING_LEN);
-    maxReadings   = PSRAM_READINGS;
-  }
-  if (!readingBuffer) {
-    Serial.println("PSRAM unavailable, using internal RAM");
-    readingBuffer = (char (*)[READING_LEN]) malloc(FALLBACK_READINGS * READING_LEN);
-    maxReadings   = FALLBACK_READINGS;
-  }
-  Serial.print("Buffer capacity: "); Serial.print(maxReadings); Serial.println(" readings");
-}
-
-void loadBufferFromFlash() {
-  File f = LittleFS.open(BUFFER_FILE, "r");
-  if (!f) 
-  {
-    Serial.print("Buffer file doesn't exist, skipping loading from flash ");
-    return;
-  }
-  while (f.available() && bufferCount < maxReadings) {
+// Read up to UPLOAD_BATCH non-blank lines from `f` into batch[]. Returns how
+// many were read; 0 means the end of the file.
+int readBatch(File& f) {
+  int n = 0;
+  while (n < UPLOAD_BATCH && f.available()) {
     String line = f.readStringUntil('\n');
     line.trim();
     if (line.length() == 0) continue;
-    strncpy(readingBuffer[bufferHead], line.c_str(), 95);
-    readingBuffer[bufferHead][95] = '\0';
-    bufferHead = (bufferHead + 1) % maxReadings;
-    bufferCount++;
+    strncpy(batch[n], line.c_str(), READING_LEN - 1);
+    batch[n][READING_LEN - 1] = '\0';
+    n++;
   }
-  f.close();
-  Serial.print("Loaded "); Serial.print(bufferCount); Serial.println(" entries from flash");
+  return n;
 }
 
-int oldestIndex() {
-  return (bufferHead - bufferCount + maxReadings) % maxReadings;
+// After a partial upload, keep only the part of BUFFER_FILE from byte `pos`
+// on (the readings not sent yet). Copies it to BUFFER_TMP, then swaps it in.
+void dropSentReadings(size_t pos) {
+  File src = LittleFS.open(BUFFER_FILE, "r");
+  File dst = LittleFS.open(BUFFER_TMP, FILE_WRITE);
+  bool ok = src && dst && src.seek(pos);
+  uint8_t buf[512];
+  while (ok && src.available()) {
+    size_t r = src.read(buf, sizeof(buf));
+    ok = r > 0 && dst.write(buf, r) == r;
+  }
+  if (src) src.close();
+  if (dst) dst.close();
+  if (!ok) {
+    // Keep the original file; the sent readings will be sent again next time
+    Serial.println("Failed to trim buffer file");
+    LittleFS.remove(BUFFER_TMP);
+    return;
+  }
+  LittleFS.remove(BUFFER_FILE);
+  LittleFS.rename(BUFFER_TMP, BUFFER_FILE);
+}
+
+// If a reboot hit between the remove and the rename in dropSentReadings(),
+// only BUFFER_TMP is left; put it back. Then report what's waiting to upload.
+void recoverBufferFile() {
+  if (!LittleFS.exists(BUFFER_FILE) && LittleFS.exists(BUFFER_TMP)) {
+    LittleFS.rename(BUFFER_TMP, BUFFER_FILE);
+    Serial.println("Recovered buffer file");
+  }
+  File f = LittleFS.open(BUFFER_FILE, "r");
+  if (!f) {
+    Serial.println("No buffered readings in flash");
+    return;
+  }
+  Serial.print("Buffered readings in flash: "); Serial.print(f.size()); Serial.println(" bytes");
+  f.close();
 }
 
 // Append one buffer line (VERSION,SENSOR_ID,datetime,t0,t1,t2[,...]) to `json`
@@ -184,46 +216,6 @@ bool appendReadingJson(String& json, const char* line, bool comma) {
   return true;
 }
 
-// POST n entries to the monitor readings API as JSON
-bool postBatchMonitor(int start, int n) {
-  String payload = "{\"monitor_id\":\"" SENSOR_ID "\",\"readings\":[";
-  payload.reserve(n * 110 + 40);
-  int added = 0;
-  for (int i = 0; i < n; i++) {
-    if (appendReadingJson(payload, readingBuffer[(start + i) % maxReadings], added > 0)) added++;
-  }
-  payload += "]}";
-  if (added == 0) return true;  // nothing valid to send; don't block the queue
-
-  HTTPClient http;
-  http.begin(MONITOR_URL);
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Bearer " MONITOR_API_KEY);
-  int code = http.POST(payload);
-  Serial.print("POST monitor "); Serial.print(added); Serial.print(" readings, status: "); Serial.println(code);
-  http.end();
-
-  return code >= 200 && code < 300;
-}
-
-// POST n entries starting at buffer index start, one entry per line
-bool postBatch(int start, int n) {
-  String payload = "";
-  payload.reserve(n * 72);
-  for (int i = 0; i < n; i++) {
-    payload += readingBuffer[(start + i) % maxReadings];
-    payload += "\n";
-  }
-
-  HTTPClient http;
-  http.begin(SAMPLES_URL);
-  http.addHeader("Content-Type", "text/plain");
-  int code = http.POST(payload);
-  Serial.print("POST "); Serial.print(n); Serial.print(" entries, status: "); Serial.println(code);
-  http.end();
-
-  return code >= 200 && code < 300;
-}
 
 #if ENABLE_HEALTH
 // Read the DHT11 and keep the value if it's valid; on a failed or out-of-range
@@ -272,51 +264,157 @@ bool sendHealth() {
 }
 #endif  // ENABLE_HEALTH
 
-void rewriteBufferFile() {
-  File f = LittleFS.open(BUFFER_FILE, FILE_WRITE);
-  if (!f) {
-    Serial.println("Failed to rewrite buffer file");
-    return;
+// POST the first n entries of batch[] to the monitor readings API as JSON
+bool postBatchMonitor(int n) {
+  String payload = "{\"monitor_id\":\"" SENSOR_ID "\",\"readings\":[";
+  payload.reserve(n * 110 + 40);
+  int added = 0;
+  for (int i = 0; i < n; i++) {
+    if (appendReadingJson(payload, batch[i], added > 0)) added++;
   }
-  int start = oldestIndex();
-  for (int i = 0; i < bufferCount; i++) {
-    f.println(readingBuffer[(start + i) % maxReadings]);
-  }
-  f.close();
+  payload += "]}";
+  if (added == 0) return true;  // nothing valid to send; don't block the queue
+
+  HTTPClient http;
+  http.begin(MONITOR_URL);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " MONITOR_API_KEY);
+  int code = http.POST(payload);
+  Serial.print("POST monitor "); Serial.print(added); Serial.print(" readings, status: "); Serial.println(code);
+  http.end();
+
+  return code >= 200 && code < 300;
 }
 
+// Upload the readings in BUFFER_FILE, oldest first, UPLOAD_BATCH at a time.
+// Stops at the first failed batch and keeps the unsent readings in the file.
 void sendBuffer() {
-  if (bufferCount == 0 || WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  File f = LittleFS.open(BUFFER_FILE, "r");
+  if (!f) return;
 
-  // Send oldest entries first, in batches; stop at the first failure
   int sent = 0;
   bool success = true;
-  while (bufferCount > 0) {
-    int n = min(bufferCount, UPLOAD_BATCH);
-    // New API first: re-sending to it is harmless, so if the old endpoint
-    // fails afterwards the retry won't create duplicates there.
-    if (!postBatchMonitor(oldestIndex(), n) || !postBatch(oldestIndex(), n)) {
+  size_t sentPos = 0;  // file offset just past the last uploaded line
+  int n;
+  while ((n = readBatch(f)) > 0) {
+    if (!postBatchMonitor(n)) {
       success = false;
       break;
     }
-    bufferCount -= n;
     sent += n;
+    sentPos = f.position();
   }
+  f.close();
 
-  lcdShowUploadResult(success, sent);
-
-  if (bufferCount == 0) {
-    bufferHead = 0;
-    deleteFile(LittleFS, BUFFER_FILE);
+  if (success) {
+    LittleFS.remove(BUFFER_FILE);
+    if (sent == 0) return;  // file had no readings; nothing to show
   } else if (sent > 0) {
-    // Partial upload: drop the sent entries from flash so a reboot doesn't resend them
-    rewriteBufferFile();
+    // Partial upload: drop the sent readings so a reboot doesn't resend them
+    dropSentReadings(sentPos);
   }
+  lcdShowUploadResult(success, sent);
+}
+
+// Prints why the chip last reset. Survives the reboot, so it shows the cause
+// of a crash/brownout even when the USB serial dropped before it was printed.
+void printResetReason() {
+  const char* r;
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   r = "power on"; break;
+    case ESP_RST_SW:        r = "software restart"; break;
+    case ESP_RST_PANIC:     r = "CRASH (panic/exception)"; break;
+    case ESP_RST_INT_WDT:   r = "CRASH (interrupt watchdog)"; break;
+    case ESP_RST_TASK_WDT:  r = "CRASH (task watchdog)"; break;
+    case ESP_RST_WDT:       r = "CRASH (other watchdog)"; break;
+    case ESP_RST_BROWNOUT:  r = "BROWNOUT (supply voltage dropped)"; break;
+    case ESP_RST_DEEPSLEEP: r = "deep sleep wake"; break;
+    case ESP_RST_EXT:       r = "reset pin"; break;
+    default:                r = "other"; break;
+  }
+  Serial.print("Reset reason: "); Serial.println(r);
+}
+
+
+// Reads the DS18B20 probes every READ_INTERVAL, adds valid values to the
+// running averages, shows them on the LCD, and every SAVE_INTERVAL appends
+// the window average to BUFFER_FILE (setting uploadDue).
+void readSensorData(unsigned long now) {
+  if (now - lastReadTime < READ_INTERVAL) return;
+  lastReadTime = now;
+
+  // Timeout 0: just checks whether the clock has been set
+  struct tm timeinfo;
+  bool timeValid = getLocalTime(&timeinfo, 0);
+
+  sensors.requestTemperatures();
+  float temps[NUM_PROBES];
+  for (int i = 0; i < NUM_PROBES; i++) {
+    temps[i] = sensors.getTempCByIndex(i);
+    // Accumulate only real values so a dropped read doesn't skew the average
+    if (isValidTemp(temps[i])) {
+      tempSum[i] += temps[i];
+      tempCount[i]++;
+    }
+  }
+
+  lcdShowReadings(timeinfo, temps[0], temps[1], temps[2]);
+
+  // Every 5 minutes, save the average of the readings taken in that window.
+  // If no probe gave a real value in the whole window (e.g. all disconnected),
+  // keep the window open and retry on the next read.
+  bool anyValid = tempCount[0] > 0 || tempCount[1] > 0 || tempCount[2] > 0;
+
+  if (now - lastSaveTime >= SAVE_INTERVAL && !anyValid) {
+    Serial.println("No valid temperature reading in this window, skipping save");
+  }
+
+  // Without a set clock the timestamp would be 1970, so keep the window
+  // open (still averaging) until a time sync succeeds.
+  if (now - lastSaveTime >= SAVE_INTERVAL && !timeValid) {
+    Serial.println("Time not synced yet, delaying save");
+  }
+
+  if (anyValid && timeValid && now - lastSaveTime >= SAVE_INTERVAL) {
+    lastSaveTime = now;
+
+    char datetime[36];
+    buildDatetimeString(datetime, sizeof(datetime), timeinfo);
+
+    // Format (v04): DATA_VERSION,SENSOR_ID,datetime,t0,t1,t2
+    // Each value is the window average; 0 if that probe had no valid reading.
+    char t[NUM_PROBES][7];
+    for (int i = 0; i < NUM_PROBES; i++) {
+      float avg = tempCount[i] > 0 ? tempSum[i] / tempCount[i] : 0;
+      dtostrf(avg, 5, 2, t[i]);
+    }
+    Serial.printf("Averaged %d/%d/%d readings\n", tempCount[0], tempCount[1], tempCount[2]);
+    for (int i = 0; i < NUM_PROBES; i++) { tempSum[i] = 0; tempCount[i] = 0; }
+
+    char line[READING_LEN + 1];
+    snprintf(line, sizeof(line), "%s,%s,%s,%s,%s,%s\n",
+             DATA_VERSION, SENSOR_ID, datetime,
+             t[0], t[1], t[2]);
+    appendFile(LittleFS, BUFFER_FILE, line);
+
+    Serial.print("Saved: "); Serial.print(line);
+
+    uploadDue = true;
+  }
+}
+
+// True when SendingData should run: a reading was just saved, or
+// SEND_RETRY_INTERVAL has passed since the last attempt.
+bool sendDue(unsigned long now) {
+  if (uploadDue) return true;
+  return now - lastSendAttempt >= SEND_RETRY_INTERVAL;
 }
 
 void setup() {
   Serial.begin(115200);
   delay(500);  // let the 1-Wire sensors power up before enumerating
+  printResetReason();
   sensors.begin();
   sensors.requestTemperatures();  // warm-up conversion; result discarded
 #if ENABLE_HEALTH
@@ -328,107 +426,99 @@ void setup() {
   if (!LittleFS.begin(FORMAT_LITTLEFS_IF_FAILED)) {
     Serial.println("LittleFS Mount Failed");
   }
-  allocateBuffer();
-  loadBufferFromFlash();
+  recoverBufferFile();
 
-  wifiSetup();
+  setupWifi();
 
-  lcdShowSyncingTime();
-  syncTime();
-  lcdClear();
+  // Short settle time before the loop starts
+  delay(BOOT_SETTLE_MS);
 
   // First save after one full averaging window
   lastSaveTime = millis();
 #if ENABLE_HEALTH
-  lastHealthTime = millis() - HEALTH_INTERVAL;
+  lastHealthTime = millis() - HEALTH_INTERVAL + FIRST_HEALTH_DELAY;
 #endif
 }
 
 void loop() {
-  reconnectWiFi();
-
   unsigned long now = millis();
 
+  switch (state) {
+    case MonitorState::Starting:
+      state = MonitorState::ConnectingToWifi;
+      break;
+
+    // One connection attempt (connectWiFi allows at most one a minute). Once
+    // the clock has been set, go back to reading even if it failed, so
+    // readings keep being saved to flash while WiFi is down.
+    case MonitorState::ConnectingToWifi:
+      connectWiFi();
+      if (isWifiConnected()) {
+        state = timeSyncedOnce ? MonitorState::ReadingSensorData : MonitorState::GettingTime;
+      } else if (timeSyncedOnce) {
+        state = MonitorState::ReadingSensorData;
+      }
+      break;
+
+    case MonitorState::GettingTime:
+      if (!isWifiConnected()) {
+        state = MonitorState::ConnectingToWifi;
+        break;
+      }
+      if (timeSyncDue()) {
+        lcdShowSyncingTime();
+        syncTime();
+      }
+      // Until the first sync succeeds, stay here (timeSyncDue retries every
+      // 5 min). A failed re-sync keeps the clock that's already set.
+      if (timeSyncedOnce) {
+        state = MonitorState::ReadingSensorData;
+      }
+      break;
+
+    // Doesn't need WiFi: readings only need the clock, which keeps running.
+    case MonitorState::ReadingSensorData:
+      readSensorData(now);
+
 #if ENABLE_HEALTH
-  if (now - lastDhtTime >= DHT_INTERVAL) {
-    lastDhtTime = now;
-    readInternalSensor();
-  }
+      if (now - lastDhtTime >= DHT_INTERVAL) {
+        lastDhtTime = now;
+        readInternalSensor();
+      }
 #endif
 
-  if (now - lastReadTime >= READ_INTERVAL) {
-    lastReadTime = now;
-
-    // Timeout 0: don't block the loop if NTP hasn't synced yet
-    struct tm timeinfo;
-    bool timeValid = getLocalTime(&timeinfo, 0);
-
-    sensors.requestTemperatures();
-    float temps[NUM_PROBES];
-    for (int i = 0; i < NUM_PROBES; i++) {
-      temps[i] = sensors.getTempCByIndex(i);
-      // Accumulate only real values so a dropped read doesn't skew the average
-      if (isValidTemp(temps[i])) {
-        tempSum[i] += temps[i];
-        tempCount[i]++;
+      if (sendDue(now)) {
+        state = MonitorState::SendingData;
+      } else if (isWifiConnected() && timeSyncDue()) {
+        state = MonitorState::GettingTime;
       }
-    }
+      break;
 
-    lcdShowReadings(timeinfo, temps[0], temps[1], temps[2]);
+    case MonitorState::SendingData:
+      // Counts as an attempt even without WiFi, so a reconnect is tried at
+      // most once per SEND_RETRY_INTERVAL. Unsent readings stay in BUFFER_FILE.
+      uploadDue = false;
+      lastSendAttempt = now;
+
+      if (!isWifiConnected()) {
+        state = MonitorState::ConnectingToWifi;
+        break;
+      }
+
+      sendBuffer();  // keeps any unsent readings in BUFFER_FILE for a retry
 
 #if ENABLE_HEALTH
-    // Only the latest reading matters, so a failed send just waits for the next interval
-    if (now - lastHealthTime >= HEALTH_INTERVAL && !isnan(internalTemp)) {
-      lastHealthTime = now;
-      sendHealth();
-    }
+      // Only the latest reading matters, so a failed send just waits for the next interval
+      if (now - lastHealthTime >= HEALTH_INTERVAL && !isnan(internalTemp)) {
+        lastHealthTime = now;
+        sendHealth();
+      }
 #endif
 
-    // Every 5 minutes, save the average of the readings taken in that window.
-    // If no probe gave a real value in the whole window (e.g. all disconnected),
-    // keep the window open and retry on the next read.
-    bool anyValid = tempCount[0] > 0 || tempCount[1] > 0 || tempCount[2] > 0;
+      state = MonitorState::ReadingSensorData;
+      break;
 
-    if (now - lastSaveTime >= SAVE_INTERVAL && !anyValid) {
-      Serial.println("No valid temperature reading in this window, skipping save");
-    }
-
-    // Without a synced clock the timestamp would be 1970, so keep the window
-    // open (still averaging) until NTP succeeds.
-    if (now - lastSaveTime >= SAVE_INTERVAL && !timeValid) {
-      Serial.println("Time not synced yet, delaying save");
-    }
-
-    if (anyValid && timeValid && now - lastSaveTime >= SAVE_INTERVAL) {
-      lastSaveTime = now;
-
-      char datetime[36];
-      buildDatetimeString(datetime, sizeof(datetime), timeinfo);
-
-      // Format (v04): DATA_VERSION,SENSOR_ID,datetime,t0,t1,t2
-      // Each value is the window average; 0 if that probe had no valid reading.
-      char t[NUM_PROBES][7];
-      for (int i = 0; i < NUM_PROBES; i++) {
-        float avg = tempCount[i] > 0 ? tempSum[i] / tempCount[i] : 0;
-        dtostrf(avg, 5, 2, t[i]);
-      }
-      Serial.printf("Averaged %d/%d/%d readings\n", tempCount[0], tempCount[1], tempCount[2]);
-      for (int i = 0; i < NUM_PROBES; i++) { tempSum[i] = 0; tempCount[i] = 0; }
-
-      snprintf(readingBuffer[bufferHead], READING_LEN, "%s,%s,%s,%s,%s,%s",
-               DATA_VERSION, SENSOR_ID, datetime,
-               t[0], t[1], t[2]);
-
-      char line[100];
-      snprintf(line, sizeof(line), "%s\n", readingBuffer[bufferHead]);
-      appendFile(LittleFS, BUFFER_FILE, line);
-
-      bufferHead = (bufferHead + 1) % maxReadings;
-      if (bufferCount < maxReadings) bufferCount++;
-
-      Serial.print("Saved: "); Serial.println(readingBuffer[(bufferHead - 1 + maxReadings) % maxReadings]);
-
-      sendBuffer();
-    }
+    default:
+      break;
   }
 }

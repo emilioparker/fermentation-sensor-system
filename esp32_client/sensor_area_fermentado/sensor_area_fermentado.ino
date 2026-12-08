@@ -1,6 +1,6 @@
 // Board: ESP32S3 Dev Module
 // Flash Size: 16MB (128Mb)
-// PSRAM: OPI PSRAM
+// PSRAM: Disabled
 // Flash Mode: QIO 80MHz
 // Partition Scheme: Custom (partitions.csv)
 // USB CDC On Boot: Enabled
@@ -39,22 +39,24 @@ Adafruit_SHT4x sht4;
 #define SENSOR_ID    "fermentado"
 #define DATA_VERSION "01"
 
-// Circular buffer for readings (allocated in PSRAM)
-#define PSRAM_READINGS    8640      // 30 days at 5 min
-#define FALLBACK_READINGS 100       // internal RAM if PSRAM is unavailable
+// Readings waiting to upload are kept only in BUFFER_FILE on flash, so they
+// survive reboots. Uploads read the file UPLOAD_BATCH lines at a time.
 #define READING_LEN       80
 #define UPLOAD_BATCH      200       // entries per POST (endpoint allows max 500)
 #define READ_INTERVAL     5000UL    // 5 seconds
+#define BOOT_SETTLE_MS    3000UL    // quiet time after time sync, before the loop starts
 #define SAVE_INTERVAL     300000UL  // 5 minutes
 #define BUFFER_FILE       "/buffer.csv"
+#define BUFFER_TMP        "/buffer.tmp"
 
-char (*readingBuffer)[READING_LEN] = nullptr;
-int  maxReadings = 0;
-int  bufferHead  = 0;
-int  bufferCount = 0;
+// One upload batch, read from BUFFER_FILE (~16 KB)
+char batch[UPLOAD_BATCH][READING_LEN];
 
 unsigned long lastReadTime = 0;
 unsigned long lastSaveTime = 0;
+
+// Set when a reading is saved; the upload runs as this pass's network step
+bool uploadDue = false;
 
 // Running sums of the valid readings taken since the last save.
 // Each save stores the average over the window, then the sums are reset.
@@ -64,40 +66,58 @@ int   sampleCount = 0;
 
 bool sensorFound = false;
 
-void allocateBuffer() {
-  if (psramFound()) {
-    readingBuffer = (char (*)[READING_LEN]) ps_malloc(PSRAM_READINGS * READING_LEN);
-    maxReadings   = PSRAM_READINGS;
-  }
-  if (!readingBuffer) {
-    Serial.println("PSRAM unavailable, using internal RAM");
-    readingBuffer = (char (*)[READING_LEN]) malloc(FALLBACK_READINGS * READING_LEN);
-    maxReadings   = FALLBACK_READINGS;
-  }
-  Serial.print("Buffer capacity: "); Serial.print(maxReadings); Serial.println(" readings");
-}
-
-void loadBufferFromFlash() {
-  File f = LittleFS.open(BUFFER_FILE, "r");
-  if (!f) {
-    Serial.println("Buffer file doesn't exist, skipping loading from flash");
-    return;
-  }
-  while (f.available() && bufferCount < maxReadings) {
+// Read up to UPLOAD_BATCH non-blank lines from `f` into batch[]. Returns how
+// many were read; 0 means the end of the file.
+int readBatch(File& f) {
+  int n = 0;
+  while (n < UPLOAD_BATCH && f.available()) {
     String line = f.readStringUntil('\n');
     line.trim();
     if (line.length() == 0) continue;
-    strncpy(readingBuffer[bufferHead], line.c_str(), READING_LEN - 1);
-    readingBuffer[bufferHead][READING_LEN - 1] = '\0';
-    bufferHead = (bufferHead + 1) % maxReadings;
-    bufferCount++;
+    strncpy(batch[n], line.c_str(), READING_LEN - 1);
+    batch[n][READING_LEN - 1] = '\0';
+    n++;
   }
-  f.close();
-  Serial.print("Loaded "); Serial.print(bufferCount); Serial.println(" entries from flash");
+  return n;
 }
 
-int oldestIndex() {
-  return (bufferHead - bufferCount + maxReadings) % maxReadings;
+// After a partial upload, keep only the part of BUFFER_FILE from byte `pos`
+// on (the readings not sent yet). Copies it to BUFFER_TMP, then swaps it in.
+void dropSentReadings(size_t pos) {
+  File src = LittleFS.open(BUFFER_FILE, "r");
+  File dst = LittleFS.open(BUFFER_TMP, FILE_WRITE);
+  bool ok = src && dst && src.seek(pos);
+  uint8_t buf[512];
+  while (ok && src.available()) {
+    size_t r = src.read(buf, sizeof(buf));
+    ok = r > 0 && dst.write(buf, r) == r;
+  }
+  if (src) src.close();
+  if (dst) dst.close();
+  if (!ok) {
+    // Keep the original file; the sent readings will be sent again next time
+    Serial.println("Failed to trim buffer file");
+    LittleFS.remove(BUFFER_TMP);
+    return;
+  }
+  LittleFS.remove(BUFFER_FILE);
+  LittleFS.rename(BUFFER_TMP, BUFFER_FILE);
+}
+
+// If a reboot hit between the remove and the rename in dropSentReadings(),
+// only BUFFER_TMP is left; put it back. Then report what's waiting to upload.
+void recoverBufferFile() {
+  if (!LittleFS.exists(BUFFER_FILE) && LittleFS.exists(BUFFER_TMP)) {
+    LittleFS.rename(BUFFER_TMP, BUFFER_FILE);
+    Serial.println("Recovered buffer file");
+  }
+  File f = LittleFS.open(BUFFER_FILE, "r");
+  if (!f) {
+    Serial.println("No buffered readings in flash");
+    return;
+  }
+  Serial.print("Buffered readings in flash: "); Serial.print(f.size()); Serial.println(" bytes");
+  f.close();
 }
 
 // Append one buffer line (version,sensor_id,datetime,ambient_temp,ambient_humidity)
@@ -126,13 +146,13 @@ bool appendReadingJson(String& json, const char* line, bool comma) {
   return true;
 }
 
-// POST n buffer entries starting at index `start` as JSON
-bool postBatch(int start, int n) {
+// POST the first n entries of batch[] as JSON
+bool postBatch(int n) {
   String payload = "{\"monitor_id\":\"" SENSOR_ID "\",\"format_version\":\"" DATA_VERSION "\",\"readings\":[";
   payload.reserve(n * 110 + 40);
   int added = 0;
   for (int i = 0; i < n; i++) {
-    if (appendReadingJson(payload, readingBuffer[(start + i) % maxReadings], added > 0)) added++;
+    if (appendReadingJson(payload, batch[i], added > 0)) added++;
   }
   payload += "]}";
   if (added == 0) return true;  // nothing valid to send; don't block the queue
@@ -148,44 +168,35 @@ bool postBatch(int start, int n) {
   return code >= 200 && code < 300;
 }
 
-void rewriteBufferFile() {
-  File f = LittleFS.open(BUFFER_FILE, FILE_WRITE);
-  if (!f) {
-    Serial.println("Failed to rewrite buffer file");
-    return;
-  }
-  int start = oldestIndex();
-  for (int i = 0; i < bufferCount; i++) {
-    f.println(readingBuffer[(start + i) % maxReadings]);
-  }
-  f.close();
-}
-
+// Upload the readings in BUFFER_FILE, oldest first, UPLOAD_BATCH at a time.
+// Stops at the first failed batch and keeps the unsent readings in the file.
 void sendBuffer() {
-  if (bufferCount == 0 || WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  File f = LittleFS.open(BUFFER_FILE, "r");
+  if (!f) return;
 
-  // Send oldest entries first, in batches; stop at the first failure
   int sent = 0;
   bool success = true;
-  while (bufferCount > 0) {
-    int n = min(bufferCount, UPLOAD_BATCH);
-    if (!postBatch(oldestIndex(), n)) {
+  size_t sentPos = 0;  // file offset just past the last uploaded line
+  int n;
+  while ((n = readBatch(f)) > 0) {
+    if (!postBatch(n)) {
       success = false;
       break;
     }
-    bufferCount -= n;
     sent += n;
+    sentPos = f.position();
   }
+  f.close();
 
-  lcdShowUploadResult(success, sent);
-
-  if (bufferCount == 0) {
-    bufferHead = 0;
-    deleteFile(LittleFS, BUFFER_FILE);
+  if (success) {
+    LittleFS.remove(BUFFER_FILE);
+    if (sent == 0) return;  // file had no readings; nothing to show
   } else if (sent > 0) {
-    // Partial upload: drop the sent entries from flash so a reboot doesn't resend them
-    rewriteBufferFile();
+    // Partial upload: drop the sent readings so a reboot doesn't resend them
+    dropSentReadings(sentPos);
   }
+  lcdShowUploadResult(success, sent);
 }
 
 // Reads the SHT41. Returns false (and leaves temp/humidity as NAN) on failure.
@@ -209,9 +220,29 @@ bool readSensor(float& temp, float& humidity) {
   return true;
 }
 
+// Prints why the chip last reset. Survives the reboot, so it shows the cause
+// of a crash/brownout even when the USB serial dropped before it was printed.
+void printResetReason() {
+  const char* r;
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   r = "power on"; break;
+    case ESP_RST_SW:        r = "software restart"; break;
+    case ESP_RST_PANIC:     r = "CRASH (panic/exception)"; break;
+    case ESP_RST_INT_WDT:   r = "CRASH (interrupt watchdog)"; break;
+    case ESP_RST_TASK_WDT:  r = "CRASH (task watchdog)"; break;
+    case ESP_RST_WDT:       r = "CRASH (other watchdog)"; break;
+    case ESP_RST_BROWNOUT:  r = "BROWNOUT (supply voltage dropped)"; break;
+    case ESP_RST_DEEPSLEEP: r = "deep sleep wake"; break;
+    case ESP_RST_EXT:       r = "reset pin"; break;
+    default:                r = "other"; break;
+  }
+  Serial.print("Reset reason: "); Serial.println(r);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(500);
+  printResetReason();
 
   lcdInit();
 
@@ -230,47 +261,34 @@ void setup() {
   if (!LittleFS.begin(FORMAT_LITTLEFS_IF_FAILED)) {
     Serial.println("LittleFS Mount Failed");
   }
-  allocateBuffer();
-  loadBufferFromFlash();
+  recoverBufferFile();
 
-  wifiSetup();
+  setupWifi();
 
   lcdShowSyncingTime();
   syncTime();
   lcdClear();
 
+  // Let WiFi/SNTP go idle before the loop starts reading and posting
+  delay(BOOT_SETTLE_MS);
+
   // Force first save on the first valid read
   lastSaveTime = millis();  // first save after one full averaging window
 }
 
-void loop() {
-  reconnectWiFi();
-
-  unsigned long now = millis();
-  if (now - lastReadTime < READ_INTERVAL) return;
-  lastReadTime = now;
-
-  struct tm timeinfo;
-  getLocalTime(&timeinfo);
-
-  float temp, humidity;
-  bool valid = readSensor(temp, humidity);
-
-  lcdShowReadings(timeinfo, temp, humidity);
-
-  // Accumulate only successful reads so a failed one doesn't skew the average
-  if (valid) {
-    tempSum     += temp;
-    humiditySum += humidity;
-    sampleCount++;
-  }
-
-  // Every 5 minutes, save the average of the readings taken in that window.
-  // If the sensor gave no valid reading in the whole window, keep the window
-  // open and retry on the next read.
+// Every 5 minutes, save the average of the readings taken in that window.
+// If the sensor gave no valid reading in the whole window, or the clock isn't
+// set yet, keep the window open (still averaging) and retry on the next read.
+// Only stores the reading; the upload happens as the loop's network step.
+void saveIfDue(unsigned long now, bool timeValid, const struct tm& timeinfo) {
   if (now - lastSaveTime < SAVE_INTERVAL) return;
   if (sampleCount == 0) {
     Serial.println("No valid SHT41 reading in this window, skipping save");
+    return;
+  }
+  // Without a set clock the timestamp would be 1970
+  if (!timeValid) {
+    Serial.println("Time not synced yet, delaying save");
     return;
   }
   lastSaveTime = now;
@@ -284,18 +302,49 @@ void loop() {
   char datetime[36];
   buildDatetimeString(datetime, sizeof(datetime), timeinfo);
 
-  // Format (v06): version,sensor_id,datetime,ambient_temp,ambient_humidity
-  snprintf(readingBuffer[bufferHead], READING_LEN, "%s,%s,%s,%.2f,%.2f",
+  // Format (v01): version,sensor_id,datetime,ambient_temp,ambient_humidity
+  char line[READING_LEN + 1];
+  snprintf(line, sizeof(line), "%s,%s,%s,%.2f,%.2f\n",
            DATA_VERSION, SENSOR_ID, datetime, avgTemp, avgHumidity);
-
-  char line[READING_LEN + 2];
-  snprintf(line, sizeof(line), "%s\n", readingBuffer[bufferHead]);
   appendFile(LittleFS, BUFFER_FILE, line);
 
-  Serial.print("Saved: "); Serial.println(readingBuffer[bufferHead]);
+  Serial.print("Saved: "); Serial.print(line);
 
-  bufferHead = (bufferHead + 1) % maxReadings;
-  if (bufferCount < maxReadings) bufferCount++;
+  uploadDue = true;
+}
 
-  sendBuffer();
+void loop() {
+  // A reconnect attempt is this pass's network step; nothing else this pass
+  if (reconnectWiFi()) return;
+
+  unsigned long now = millis();
+  if (now - lastReadTime < READ_INTERVAL) return;
+  lastReadTime = now;
+
+  // Timeout 0: just checks whether the clock has been set
+  struct tm timeinfo;
+  bool timeValid = getLocalTime(&timeinfo, 0);
+
+  float temp, humidity;
+  bool valid = readSensor(temp, humidity);
+
+  lcdShowReadings(timeinfo, temp, humidity);
+
+  // Accumulate only successful reads so a failed one doesn't skew the average
+  if (valid) {
+    tempSum     += temp;
+    humiditySum += humidity;
+    sampleCount++;
+  }
+
+  saveIfDue(now, timeValid, timeinfo);
+
+  // At most one network operation per pass, so requests never overlap or
+  // run back to back. The upload goes first; a due time sync runs next pass.
+  if (uploadDue) {
+    uploadDue = false;
+    sendBuffer();
+  } else if (timeSyncDue(timeValid)) {
+    syncTime();
+  }
 }
