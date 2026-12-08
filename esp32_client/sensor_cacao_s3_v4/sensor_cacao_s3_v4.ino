@@ -404,6 +404,7 @@ void setup() {
   dht.begin();
 
   lcdInit();
+  lcdShowStarting();
 
   if (!LittleFS.begin(FORMAT_LITTLEFS_IF_FAILED)) {
     Serial.println("LittleFS Mount Failed");

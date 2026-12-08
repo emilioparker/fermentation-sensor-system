@@ -90,6 +90,7 @@ bool tryConnect(const WifiNetwork& net, int32_t channel = 0, const uint8_t* bssi
 // network, strongest signal first. Each AP is a separate candidate, so with
 // several APs sharing one SSID (mesh / repeaters) the closest comes first.
 void scanNetworks() {
+  lcdShowScanning();
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   delay(500);

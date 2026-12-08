@@ -21,6 +21,16 @@ void lcdInit() {
   lcd.backlight();
 }
 
+void lcdShowStarting() {
+  lcd.clear();
+  lcd.print("Iniciando....");
+}
+
+void lcdShowScanning() {
+  lcd.clear();
+  lcd.print("Revisando red..");
+}
+
 void lcdShowTrying(const char* ssid) {
   lcd.clear();
   lcd.setCursor(0, 0); lcd.print("Trying:");
