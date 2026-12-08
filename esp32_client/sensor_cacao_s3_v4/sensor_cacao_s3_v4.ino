@@ -58,7 +58,7 @@ DallasTemperature sensors(&oneWire);
 #define DHT_TYPE DHT11
 DHT dht(DHT_PIN, DHT_TYPE);
 
-#define SENSOR_ID    "sentry_stage_1"
+#define SENSOR_ID    "sentry_stage_4"
 #define DATA_VERSION "05"
 
 // Readings waiting to upload are kept only in BUFFER_FILE on flash, so they
@@ -226,9 +226,9 @@ void readInternalSensor() {
     internalHumidity = h;
   }
 
-  // Testing output: every reading, plus the value being kept
-  Serial.printf("DHT11 %s: %.1f C, %.1f %%RH | kept: %.1f C, %.1f %%RH\n",
-                valid ? "ok" : "REJECTED", t, h, internalTemp, internalHumidity);
+  if (!valid) {
+    Serial.printf("DHT11 read rejected: %.1f C, %.1f %%RH\n", t, h);
+  }
 }
 
 // POST device health as "version,sensor_id,temp,humidity,uptime_s".

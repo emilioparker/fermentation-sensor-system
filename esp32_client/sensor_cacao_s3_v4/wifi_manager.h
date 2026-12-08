@@ -86,10 +86,9 @@ bool tryConnect(const WifiNetwork& net, int32_t channel = 0, const uint8_t* bssi
   return false;
 }
 
-// Scan, then try the saved networks that are in range, strongest signal first.
-// Each access point is tried separately, so with several APs sharing one SSID
-// (mesh / repeaters) the closest is tried first. If no saved network shows up
-// in the scan (hidden SSID, or the scan failed), try them all in file order.
+// Scan and fill candidates[] with the access points that match a saved
+// network, strongest signal first. Each AP is a separate candidate, so with
+// several APs sharing one SSID (mesh / repeaters) the closest comes first.
 void scanNetworks() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -131,24 +130,21 @@ void scanNetworks() {
   }
 }
 
-void tryAvailableNetworks()
-{
+// Try the candidates found by scanNetworks() in order. If the scan found none
+// (hidden SSID, or the scan failed), try every saved network in file order.
+void tryAvailableNetworks() {
   if (candidateCount > 0) {
-    Serial.printf("%d saved network(s) in range\n", candidateCount);
-    for (int i = 0; i < candidateCount; i++) {
-      Serial.printf("  %s: %d dBm\n", networks[candidates[i].net].ssid, (int)candidates[i].rssi);
-    }
     for (int i = 0; i < candidateCount; i++) {
       if (tryConnect(networks[candidates[i].net], candidates[i].channel, candidates[i].bssid)) return;
     }
   } else {
-    Serial.println("No saved network found in scan, trying all in file order");
     for (int i = 0; i < networkCount; i++) {
       if (tryConnect(networks[i])) return;
     }
   }
 
   Serial.println("All networks failed.");
+  lcdShowNoWifi();
 }
 
 bool isWifiConnected() {
@@ -161,20 +157,19 @@ bool wifiRetryDue() {
   return lastAttempt == 0 || millis() - lastAttempt >= WIFI_RETRY_INTERVAL;
 }
 
-// Retries the connection at most once per WIFI_RETRY_INTERVAL while
-// disconnected. Returns true if it attempted a reconnect (i.e. it used the
-// network this loop pass), so the caller can skip any other network work.
-bool connectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return false;
-  if (!wifiRetryDue()) return false;
+// While disconnected, scans and tries the saved networks, at most once per
+// WIFI_RETRY_INTERVAL. Blocking: each network tried takes up to ~11 s.
+void connectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (!wifiRetryDue()) return;
   lastAttempt = millis();
   Serial.println("Connecting to wifi");
   scanNetworks();
   tryAvailableNetworks();
-  return true;
 }
 
-// Scans available networks, then connects. Halts on failure.
+// Loads the saved networks and puts WiFi in station mode. Doesn't connect:
+// the loop does that through connectWiFi().
 void setupWifi() {
   loadNetworks();
   WiFi.mode(WIFI_STA);

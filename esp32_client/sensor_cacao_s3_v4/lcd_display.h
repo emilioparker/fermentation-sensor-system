@@ -21,16 +21,6 @@ void lcdInit() {
   lcd.backlight();
 }
 
-void lcdClear() {
-  lcd.clear();
-}
-
-void lcdShowNetwork(const char* ssid, int rssi) {
-  lcd.clear();
-  lcd.setCursor(0, 0); lcd.print(ssid);
-  lcd.setCursor(0, 1); lcd.print(rssi); lcd.print(" dBm");
-}
-
 void lcdShowTrying(const char* ssid) {
   lcd.clear();
   lcd.setCursor(0, 0); lcd.print("Trying:");
