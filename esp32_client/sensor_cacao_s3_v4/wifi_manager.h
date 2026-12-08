@@ -7,6 +7,7 @@
 #define MAX_SSID_LEN  32
 #define MAX_PASS_LEN  64
 #define MAX_CANDIDATES 20
+#define WIFI_RETRY_INTERVAL 60000UL  // at most one reconnect attempt a minute
 
 typedef struct {
   const char* ssid;
@@ -154,15 +155,19 @@ bool isWifiConnected() {
   return WiFi.status() == WL_CONNECTED;
 }
 
-// Retries the connection at most once a minute while disconnected.
-// Returns true if it attempted a reconnect (i.e. it used the network this
-// loop pass), so the caller can skip any other network work until next pass.
+// True when a reconnect attempt is allowed: right away if none has been made
+// yet, then at most once per WIFI_RETRY_INTERVAL.
+bool wifiRetryDue() {
+  return lastAttempt == 0 || millis() - lastAttempt >= WIFI_RETRY_INTERVAL;
+}
+
+// Retries the connection at most once per WIFI_RETRY_INTERVAL while
+// disconnected. Returns true if it attempted a reconnect (i.e. it used the
+// network this loop pass), so the caller can skip any other network work.
 bool connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) return false;
-  unsigned long now = millis();
-  // lastAttempt == 0: no attempt yet, so the first one runs right away
-  if (lastAttempt != 0 && now - lastAttempt < 60000UL) return false;
-  lastAttempt = now;
+  if (!wifiRetryDue()) return false;
+  lastAttempt = millis();
   Serial.println("Connecting to wifi");
   scanNetworks();
   tryAvailableNetworks();

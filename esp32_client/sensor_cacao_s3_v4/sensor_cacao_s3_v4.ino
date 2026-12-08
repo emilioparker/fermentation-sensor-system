@@ -25,18 +25,10 @@
 #define USE_PRODUCTION 1
 // ---------------------------------------------------------------------------
 
-// ---- Health / DHT11 -------------------------------------------------------
-// 1 = read the DHT11 (internal temp/humidity) and POST device health,
-// 0 = no DHT11 and no health reports
-#define ENABLE_HEALTH 1
-// ---------------------------------------------------------------------------
-
 #include "lcd_display.h"
 #include "OneWire.h"
 #include "DallasTemperature.h"
-#if ENABLE_HEALTH
-  #include "DHT.h"
-#endif
+#include "DHT.h"
 #include "wifi_manager.h"
 #include <HTTPClient.h>
 #include "time_utils.h"
@@ -62,11 +54,9 @@
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature sensors(&oneWire);
 
-#if ENABLE_HEALTH
 // DHT11 inside the enclosure, for device health (internal temp/humidity)
 #define DHT_TYPE DHT11
 DHT dht(DHT_PIN, DHT_TYPE);
-#endif
 
 #define SENSOR_ID    "sentry_stage_1"
 #define DATA_VERSION "05"
@@ -80,7 +70,6 @@ DHT dht(DHT_PIN, DHT_TYPE);
 #define SAVE_INTERVAL    300000UL  // 5 minutes
 #define BUFFER_FILE      "/buffer.csv"
 #define BUFFER_TMP       "/buffer.tmp"
-#if ENABLE_HEALTH
 #define HEALTH_INTERVAL  300000UL  // 5 minutes
 #define FIRST_HEALTH_DELAY 30000UL // first health POST ~30 s after boot
 #define DHT_INTERVAL     12000UL   // 12 seconds between DHT11 reads
@@ -89,7 +78,6 @@ DHT dht(DHT_PIN, DHT_TYPE);
 #ifndef HEALTH_URL
 #define HEALTH_URL "https://cacao.parkerlabs.dev/api/monitor/health"
 #endif
-#endif
 
 
 enum class MonitorState : uint8_t {
@@ -97,7 +85,8 @@ enum class MonitorState : uint8_t {
     ConnectingToWifi,
     GettingTime,
     ReadingSensorData,
-    SendingData
+    SendingData,
+    SendingHealth
   };
 
 MonitorState state = MonitorState::Starting;
@@ -108,12 +97,17 @@ char batch[UPLOAD_BATCH][READING_LEN];
 unsigned long lastReadTime = 0;
 unsigned long lastSaveTime = 0;
 
+// False until the first read. Reading only starts after WiFi and the first
+// time sync, which can take a while, so the first averaging window starts at
+// the first read rather than at boot (otherwise it would save a single sample).
+bool windowStarted = false;
+
 // Set when a reading is saved; the loop then switches to SendingData
 bool uploadDue = false;
 
 // Besides after each save, SendingData also runs this often: it retries
-// readings a failed upload left in BUFFER_FILE, reconnects WiFi if it's down,
-// and sends health when due
+// readings a failed upload left in BUFFER_FILE. WiFi reconnects (every
+// WIFI_RETRY_INTERVAL) and health are handled by their own states.
 #define SEND_RETRY_INTERVAL 60000UL  // 1 minute
 unsigned long lastSendAttempt = 0;
 
@@ -122,14 +116,12 @@ unsigned long lastSendAttempt = 0;
 #define NUM_PROBES 3
 float tempSum[NUM_PROBES]   = {0};
 int   tempCount[NUM_PROBES] = {0};
-#if ENABLE_HEALTH
 unsigned long lastHealthTime = 0;
 unsigned long lastDhtTime    = 0;
 
 // Last valid DHT11 reading (only the latest is kept)
 float internalTemp     = NAN;
 float internalHumidity = NAN;
-#endif
 
 // DS18B20 returns -127 when unreachable and 85 (power-on reset value) before
 // its first conversion completes; neither is a real reading.
@@ -217,7 +209,6 @@ bool appendReadingJson(String& json, const char* line, bool comma) {
 }
 
 
-#if ENABLE_HEALTH
 // Read the DHT11 and keep the value if it's valid; on a failed or out-of-range
 // read the previous valid reading is retained.
 // A misread can pass the checksum as all zeros (e.g. 0.0 C / 0.9 %RH), so values
@@ -262,7 +253,6 @@ bool sendHealth() {
 
   return code >= 200 && code < 300;
 }
-#endif  // ENABLE_HEALTH
 
 // POST the first n entries of batch[] to the monitor readings API as JSON
 bool postBatchMonitor(int n) {
@@ -344,6 +334,11 @@ void readSensorData(unsigned long now) {
   if (now - lastReadTime < READ_INTERVAL) return;
   lastReadTime = now;
 
+  if (!windowStarted) {
+    windowStarted = true;
+    lastSaveTime = now;
+  }
+
   // Timeout 0: just checks whether the clock has been set
   struct tm timeinfo;
   bool timeValid = getLocalTime(&timeinfo, 0);
@@ -366,10 +361,6 @@ void readSensorData(unsigned long now) {
   // keep the window open and retry on the next read.
   bool anyValid = tempCount[0] > 0 || tempCount[1] > 0 || tempCount[2] > 0;
 
-  if (now - lastSaveTime >= SAVE_INTERVAL && !anyValid) {
-    Serial.println("No valid temperature reading in this window, skipping save");
-  }
-
   // Without a set clock the timestamp would be 1970, so keep the window
   // open (still averaging) until a time sync succeeds.
   if (now - lastSaveTime >= SAVE_INTERVAL && !timeValid) {
@@ -382,7 +373,7 @@ void readSensorData(unsigned long now) {
     char datetime[36];
     buildDatetimeString(datetime, sizeof(datetime), timeinfo);
 
-    // Format (v04): DATA_VERSION,SENSOR_ID,datetime,t0,t1,t2
+    // Format (v05): DATA_VERSION,SENSOR_ID,datetime,t0,t1,t2
     // Each value is the window average; 0 if that probe had no valid reading.
     char t[NUM_PROBES][7];
     for (int i = 0; i < NUM_PROBES; i++) {
@@ -404,22 +395,13 @@ void readSensorData(unsigned long now) {
   }
 }
 
-// True when SendingData should run: a reading was just saved, or
-// SEND_RETRY_INTERVAL has passed since the last attempt.
-bool sendDue(unsigned long now) {
-  if (uploadDue) return true;
-  return now - lastSendAttempt >= SEND_RETRY_INTERVAL;
-}
-
 void setup() {
   Serial.begin(115200);
   delay(500);  // let the 1-Wire sensors power up before enumerating
   printResetReason();
   sensors.begin();
   sensors.requestTemperatures();  // warm-up conversion; result discarded
-#if ENABLE_HEALTH
   dht.begin();
-#endif
 
   lcdInit();
 
@@ -433,11 +415,7 @@ void setup() {
   // Short settle time before the loop starts
   delay(BOOT_SETTLE_MS);
 
-  // First save after one full averaging window
-  lastSaveTime = millis();
-#if ENABLE_HEALTH
   lastHealthTime = millis() - HEALTH_INTERVAL + FIRST_HEALTH_DELAY;
-#endif
 }
 
 void loop() {
@@ -480,40 +458,37 @@ void loop() {
     case MonitorState::ReadingSensorData:
       readSensorData(now);
 
-#if ENABLE_HEALTH
       if (now - lastDhtTime >= DHT_INTERVAL) {
         lastDhtTime = now;
         readInternalSensor();
       }
-#endif
 
-      if (sendDue(now)) {
+      // it will keep retrying
+      if(uploadDue || (now - lastSendAttempt >= SEND_RETRY_INTERVAL)){
+        lastSendAttempt = now;
+        uploadDue = false;
         state = MonitorState::SendingData;
+      } else if (isWifiConnected() && now - lastHealthTime >= HEALTH_INTERVAL && !isnan(internalTemp)) {
+        lastHealthTime = now;
+        state = MonitorState::SendingHealth;
       } else if (isWifiConnected() && timeSyncDue()) {
         state = MonitorState::GettingTime;
+      } else if (!isWifiConnected() && wifiRetryDue()) {
+        state = MonitorState::ConnectingToWifi;
       }
       break;
 
     case MonitorState::SendingData:
-      // Counts as an attempt even without WiFi, so a reconnect is tried at
-      // most once per SEND_RETRY_INTERVAL. Unsent readings stay in BUFFER_FILE.
-      uploadDue = false;
-      lastSendAttempt = now;
-
-      if (!isWifiConnected()) {
-        state = MonitorState::ConnectingToWifi;
-        break;
-      }
-
+      // Does nothing without WiFi (reconnects are handled from
+      // ReadingSensorData); unsent readings stay in BUFFER_FILE.
       sendBuffer();  // keeps any unsent readings in BUFFER_FILE for a retry
+      state = MonitorState::ReadingSensorData;
 
-#if ENABLE_HEALTH
+      break;
+    case MonitorState::SendingHealth:
+
       // Only the latest reading matters, so a failed send just waits for the next interval
-      if (now - lastHealthTime >= HEALTH_INTERVAL && !isnan(internalTemp)) {
-        lastHealthTime = now;
-        sendHealth();
-      }
-#endif
+      sendHealth();
 
       state = MonitorState::ReadingSensorData;
       break;
